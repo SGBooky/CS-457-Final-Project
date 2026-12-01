@@ -25,7 +25,7 @@ Nodes use the required `<initials>-*` naming:
 | C | `192.168.20.0/24` | Gi0/3 `192.168.20.1` | `BS-Server` static `192.168.20.100` |
 | External | `192.168.255.0/24` | Gi0/0 DHCP + NAT outside | `BS-ExtConn` |
 
-![CML topology with BS-R1, BS-Client1, BS-Client2, BS-Server, BS-ExtConn](sprint4_screenshots/topology_bs_r1.png)
+![CML topology with BS-R1, BS-Client1, BS-Client2, BS-Server, BS-ExtConn](sprint4_screenshots/01_topology.png)
 
 ---
 
@@ -38,7 +38,7 @@ All required interfaces are `up/up`:
 - Gi0/2: `192.168.11.1` (Subnet B)
 - Gi0/3: `192.168.20.1` (Subnet C)
 
-![BS-R1 show ip interface brief](sprint4_screenshots/show_ip_int_br_real.png)
+![BS-R1 show ip interface brief](sprint4_screenshots/02_show_ip_int_br.png)
 
 ---
 
@@ -46,11 +46,11 @@ All required interfaces are `up/up`:
 
 Connected (`C`) routes exist for all three internal subnets; default route via External Connector.
 
-![BS-R1 show ip route](sprint4_screenshots/show_ip_route_real.png)
+![BS-R1 show ip route](sprint4_screenshots/03_show_ip_route.png)
 
 `show hosts` confirms authoritative A-record `server.schlicting.edu` → `192.168.20.100` `(perm, OK)`:
 
-![BS-R1 show hosts](sprint4_screenshots/show_hosts_real.png)
+![BS-R1 show hosts](sprint4_screenshots/03b_show_hosts.png)
 
 ---
 
