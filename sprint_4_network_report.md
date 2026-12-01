@@ -44,20 +44,13 @@ All required interfaces are `up/up`:
 
 ## 3. Routing Table — `show ip route`
 
-Connected (`C`) routes exist for all three internal subnets; default route via External Connector:
+Connected (`C`) routes exist for all three internal subnets; default route via External Connector.
 
-```
-S*  0.0.0.0/0 via 192.168.255.1
-C   192.168.10.0/24  GigabitEthernet0/1
-C   192.168.11.0/24  GigabitEthernet0/2
-C   192.168.20.0/24  GigabitEthernet0/3
-```
+![BS-R1 show ip route](sprint4_screenshots/03_show_ip_route.png)
 
-`show hosts` confirms authoritative A-record:
+`show hosts` confirms authoritative A-record `server.schlicting.edu` → `192.168.20.100` `(perm, OK)`:
 
-`server.schlicting.edu` → `192.168.20.100` `(perm, OK)`
-
-![BS-R1 show ip route and show hosts](sprint4_screenshots/03_show_ip_route_hosts.png)
+![BS-R1 show hosts](sprint4_screenshots/03b_show_hosts.png)
 
 ---
 
