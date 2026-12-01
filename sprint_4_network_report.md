@@ -25,7 +25,7 @@ Nodes use the required `<initials>-*` naming:
 | C | `192.168.20.0/24` | Gi0/3 `192.168.20.1` | `BS-Server` static `192.168.20.100` |
 | External | `192.168.255.0/24` | Gi0/0 DHCP + NAT outside | `BS-ExtConn` |
 
-![CML topology with BS-R1, BS-Client1, BS-Client2, BS-Server, BS-ExtConn](sprint4_screenshots/01_topology.png)
+![CML topology with BS-R1, BS-Client1, BS-Client2, BS-Server, BS-ExtConn](sprint4_screenshots/topology_bs_r1.png)
 
 ---
 
