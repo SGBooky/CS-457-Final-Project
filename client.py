@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Terminal Trivia CLI client — Sprint 3 implementation.
+"""Terminal Trivia CLI client — Sprint 3+ reconnect-capable implementation.
 
-Thin terminal: renders server pushes and submits CONNECT / MOVE / DISCONNECT.
+Thin terminal: renders server pushes and submits CONNECT / MOVE / DISCONNECT /
+RECONNECT. Restores the active question from RESUME after a grace-period reconnect.
 Does not compute authoritative scores or winners locally.
 """
 
@@ -17,6 +18,8 @@ from typing import Any
 from protocol import make_message, recv_messages, send_message
 
 VALID_CHOICES = frozenset({"A", "B", "C", "D"})
+RECONNECT_ATTEMPTS: int = 6
+RECONNECT_DELAY_SEC: float = 2.0
 
 
 class TriviaClient:
@@ -29,6 +32,7 @@ class TriviaClient:
         display_name: str,
         demo: bool = False,
         demo_answers: list[str] | None = None,
+        session_id: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -40,11 +44,14 @@ class TriviaClient:
         self.sock: socket.socket | None = None
         self.recv_buffer = bytearray()
         self.role: str | None = None
+        self.session_id: str | None = session_id
         self.current_round: int | None = None
         self.awaiting_answer = False
         self.game_over = False
+        self.match_paused = False
         self.lock = threading.Lock()
         self.running = True
+        self.intentional_close = False
 
     def log(self, message: str) -> None:
         print(message, flush=True)
@@ -53,10 +60,21 @@ class TriviaClient:
         line = "=" * 52
         self.log(f"\n{line}\n  {title}\n{line}")
 
+    def open_tcp(self) -> None:
+        """Resolve hostname via DNS and open a TCP stream socket.
+
+        Raises ``socket.gaierror`` / ``OSError`` on failure (used by reconnect).
+        """
+        server_ip = socket.gethostbyname(self.host)
+        self.log(f"[CLIENT] Resolved '{self.host}' -> {server_ip}")
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.connect((server_ip, self.port))
+        self.log(f"[CLIENT] Connected to {self.host}:{self.port}")
+
     def connect_tcp(self) -> None:
-        """Resolve hostname via DNS and open a TCP stream socket."""
+        """Initial connect; exits the process on DNS / TCP failure."""
         try:
-            server_ip = socket.gethostbyname(self.host)
+            self.open_tcp()
         except socket.gaierror:
             print(f"[ERROR] Unable to resolve DNS hostname '{self.host}'.")
             print(
@@ -64,15 +82,9 @@ class TriviaClient:
                 "('ip dns server' / 'ip host') or verify domain spelling."
             )
             sys.exit(1)
-
-        self.log(f"[CLIENT] Resolved '{self.host}' -> {server_ip}")
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            self.sock.connect((server_ip, self.port))
         except OSError as exc:
             print(f"[ERROR] Unable to connect to {self.host}:{self.port} ({exc})")
             sys.exit(1)
-        self.log(f"[CLIENT] Connected to {self.host}:{self.port}")
 
     def send(self, message: dict[str, Any]) -> None:
         assert self.sock is not None
@@ -83,6 +95,18 @@ class TriviaClient:
             "CONNECT",
             self.display_name,
             {"display_name": self.display_name},
+        )
+        self.send(msg)
+
+    def send_reconnect(self) -> None:
+        assert self.session_id is not None
+        msg = make_message(
+            "RECONNECT",
+            self.role or self.display_name,
+            {
+                "session_id": self.session_id,
+                "display_name": self.display_name,
+            },
         )
         self.send(msg)
 
@@ -101,6 +125,7 @@ class TriviaClient:
     def send_disconnect(self, reason: str = "quit") -> None:
         if self.sock is None:
             return
+        self.intentional_close = True
         try:
             self.send(
                 make_message(
@@ -112,8 +137,11 @@ class TriviaClient:
         except OSError:
             pass
 
-    def render_question(self, payload: dict[str, Any]) -> None:
-        self.banner(f"Round {payload.get('round')} — Your Turn")
+    def render_question(self, payload: dict[str, Any], *, resumed: bool = False) -> None:
+        title = f"Round {payload.get('round')} — Your Turn"
+        if resumed:
+            title = f"Round {payload.get('round')} — Resumed"
+        self.banner(title)
         self.log(payload.get("prompt", ""))
         options = payload.get("options", {})
         for key in ("A", "B", "C", "D"):
@@ -157,27 +185,80 @@ class TriviaClient:
         self.log(f"Final  : Player_1={finals.get('Player_1')}  Player_2={finals.get('Player_2')}")
         self.log(f"Rounds : {payload.get('rounds_played')}")
 
+    def render_paused(self, payload: dict[str, Any]) -> None:
+        self.banner("Match Paused")
+        self.log(payload.get("message", "Waiting for reconnect..."))
+        self.log(f"Grace period: {payload.get('grace_sec')}s")
+        scores = payload.get("scores", {})
+        if scores:
+            self.log(f"Scores: P1={scores.get('Player_1', 0)}  P2={scores.get('Player_2', 0)}")
+
+    def apply_resume(self, payload: dict[str, Any]) -> None:
+        """Restore role, scores context, and the active question after reconnect."""
+        self.match_paused = False
+        self.role = payload.get("role", self.role)
+        if payload.get("session_id"):
+            self.session_id = payload.get("session_id")
+        self.current_round = payload.get("round", self.current_round)
+
+        self.banner("Match Resumed")
+        self.log(f"You are {self.role}")
+        if payload.get("opponent"):
+            self.log(f"Opponent: {payload.get('opponent')}")
+        scores = payload.get("scores", {})
+        self.log(
+            f"Scores: Player_1={scores.get('Player_1', 0)}  "
+            f"Player_2={scores.get('Player_2', 0)}"
+        )
+        remaining = payload.get("time_remaining_sec")
+        if remaining is not None:
+            self.log(f"Time remaining this round: {remaining}s")
+
+        question = payload.get("question")
+        already = bool(payload.get("already_answered"))
+        if isinstance(question, dict) and question.get("prompt"):
+            self.current_round = question.get("round", self.current_round)
+            self.awaiting_answer = not already
+            self.render_question(question, resumed=True)
+            if already:
+                self.log("[CLIENT] You already answered this round — waiting for scoring.")
+            elif self.demo and self.awaiting_answer:
+                self._demo_answer()
+        else:
+            self.awaiting_answer = False
+            self.log("[CLIENT] No active question to restore.")
+
     def handle_message(self, msg: dict[str, Any]) -> None:
         msg_type = msg.get("msg_type")
         payload = msg.get("payload", {})
 
         if msg_type == "LOBBY_WAIT":
             self.role = payload.get("role", self.role)
+            if payload.get("session_id"):
+                self.session_id = payload.get("session_id")
             self.banner("Lobby")
             self.log(payload.get("message", "Waiting for Player 2..."))
             self.log(f"Assigned role: {self.role}")
+            if self.session_id:
+                self.log(f"Session id: {self.session_id}")
 
         elif msg_type == "GAME_START":
             self.role = payload.get("role", self.role)
+            if payload.get("session_id"):
+                self.session_id = payload.get("session_id")
+            self.match_paused = False
             self.banner("Match Starting")
             self.log(f"You are {self.role}")
             self.log(f"Opponent: {payload.get('opponent')}")
+            if self.session_id:
+                self.log(f"Session id: {self.session_id}")
             self.log(
                 f"Rounds: {payload.get('total_rounds')} | "
                 f"Time limit: {payload.get('time_limit_sec')}s"
             )
 
         elif msg_type == "QUESTION":
+            self.match_paused = False
             self.current_round = payload.get("round")
             self.awaiting_answer = True
             self.render_question(payload)
@@ -186,6 +267,14 @@ class TriviaClient:
 
         elif msg_type == "STATE_UPDATE":
             self.render_state(payload)
+
+        elif msg_type == "GAME_PAUSED":
+            self.match_paused = True
+            self.awaiting_answer = False
+            self.render_paused(payload)
+
+        elif msg_type == "RESUME":
+            self.apply_resume(payload)
 
         elif msg_type == "ERROR":
             self.log(
@@ -197,7 +286,9 @@ class TriviaClient:
 
         elif msg_type == "GAME_OVER":
             self.game_over = True
+            self.match_paused = False
             self.awaiting_answer = False
+            self.session_id = None
             self.render_game_over(payload)
             self.running = False
 
@@ -217,30 +308,70 @@ class TriviaClient:
         time.sleep(0.15)
         self.send_move(choice)
 
+    def _try_reconnect(self) -> bool:
+        """Open a new TCP session and RECONNECT with the preserved session_id."""
+        if not self.session_id or self.game_over or self.intentional_close:
+            return False
+
+        self.log(
+            f"[CLIENT] Connection lost — attempting reconnect "
+            f"(session={self.session_id}, up to {RECONNECT_ATTEMPTS} tries)..."
+        )
+        for attempt in range(1, RECONNECT_ATTEMPTS + 1):
+            if not self.running or self.intentional_close or self.game_over:
+                return False
+            try:
+                if self.sock is not None:
+                    try:
+                        self.sock.close()
+                    except OSError:
+                        pass
+                self.recv_buffer = bytearray()
+                self.open_tcp()
+                self.send_reconnect()
+                self.log(f"[CLIENT] Reconnect attempt {attempt} succeeded.")
+                return True
+            except (OSError, socket.gaierror) as exc:
+                self.log(f"[CLIENT] Reconnect attempt {attempt} failed: {exc}")
+            time.sleep(RECONNECT_DELAY_SEC)
+        return False
+
     def reader_loop(self) -> None:
-        assert self.sock is not None
-        try:
-            while self.running:
+        while self.running:
+            assert self.sock is not None
+            lost = False
+            while self.running and not lost:
                 try:
                     messages = recv_messages(self.sock, self.recv_buffer)
                 except ConnectionError:
                     self.log("[CLIENT] Server closed the connection.")
-                    self.running = False
+                    lost = True
                     break
                 except ValueError:
                     self.log("[CLIENT] Received malformed framed data.")
                     continue
-                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
+                except (
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    ConnectionAbortedError,
+                    OSError,
+                ) as exc:
                     self.log(f"[CLIENT] Connection lost: {exc}")
-                    self.running = False
+                    lost = True
                     break
 
                 for message in messages:
                     with self.lock:
                         self.handle_message(message)
-        finally:
+
+            if not lost:
+                break
+            if self.intentional_close or self.game_over or not self.running:
+                break
+            if self.session_id and self._try_reconnect():
+                continue
             self.running = False
-            
+            break
 
     def input_loop(self) -> None:
         """Blocking stdin reader for A/B/C/D or quit (interactive mode only)."""
@@ -264,7 +395,9 @@ class TriviaClient:
                 break
             if text in VALID_CHOICES:
                 with self.lock:
-                    if self.awaiting_answer and self.current_round is not None:
+                    if self.match_paused:
+                        self.log("[CLIENT] Match is paused — wait for reconnect/resume.")
+                    elif self.awaiting_answer and self.current_round is not None:
                         self.send_move(text)
                     else:
                         self.log("[CLIENT] No active question — wait for your turn.")
@@ -274,7 +407,11 @@ class TriviaClient:
     def run(self) -> None:
         self.connect_tcp()
         assert self.sock is not None
-        self.send_connect()
+        if self.session_id:
+            self.log(f"[CLIENT] Rejoining with session_id={self.session_id}")
+            self.send_reconnect()
+        else:
+            self.send_connect()
 
         reader = threading.Thread(target=self.reader_loop, daemon=True, name="Reader")
         reader.start()
@@ -286,15 +423,19 @@ class TriviaClient:
             else:
                 self.input_loop()
         except KeyboardInterrupt:
-            self.log("\n[CLIENT] Interrupted — forfeiting.")
-            self.send_disconnect("forfeit")
+            # No DISCONNECT message — server treats this like a transport drop and PAUSEs.
+            self.log(
+                "\n[CLIENT] Interrupted — closing socket. "
+                "Relaunch with the same -n name within the grace period to resume."
+            )
         finally:
             self.running = False
             reader.join(timeout=2.0)
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
             self.log("[CLIENT] Disconnected.")
 
 
@@ -343,6 +484,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Comma-separated A/B/C/D answers used with --demo (e.g. B,B,C).",
     )
+    parser.add_argument(
+        "--session-id",
+        default="",
+        help=(
+            "Optional explicit reconnect token. Usually unnecessary: after a drop, "
+            "relaunch with the same -n display name during the pause grace period."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -354,12 +503,14 @@ def main() -> None:
             print(f"[ERROR] Invalid demo answer '{ans}'. Use A/B/C/D.")
             sys.exit(1)
 
+    session_id = args.session_id.strip() or None
     client = TriviaClient(
         host=args.host,
         port=args.port,
         display_name=args.name,
         demo=args.demo,
         demo_answers=answers,
+        session_id=session_id,
     )
     client.run()
 

@@ -16,7 +16,8 @@ This protocol defines every application-layer message exchanged between Terminal
 1. Join with a display name (`CONNECT`)
 2. Submit answer choices (`MOVE`)
 3. Quit intentionally (`DISCONNECT`)
-4. Render server-pushed updates (`LOBBY_WAIT`, `GAME_START`, `QUESTION`, `STATE_UPDATE`, `ERROR`, `GAME_OVER`)
+4. Rejoin a paused match with a preserved `session_id` (`RECONNECT`)
+5. Render server-pushed updates (`LOBBY_WAIT`, `GAME_START`, `QUESTION`, `STATE_UPDATE`, `ERROR`, `GAME_OVER`, `GAME_PAUSED`, `RESUME`)
 
 ---
 
@@ -135,6 +136,9 @@ Generic envelope:
 | `ERROR` | Server → Client | Reject invalid / late / out-of-window / malformed messages |
 | `DISCONNECT` | Client → Server | Intentional quit / forfeit notification |
 | `GAME_OVER` | Server → Clients | Final outcome (Winner / Draw / Forfeit) and final scores |
+| `RECONNECT` | Client → Server | Reattach to a preserved seat during `PAUSED` using `session_id` |
+| `GAME_PAUSED` | Server → Clients | Match frozen; reconnect grace period is running |
+| `RESUME` | Server → Clients | Match resumed; restore role, scores, and current question |
 
 ---
 
@@ -164,7 +168,8 @@ Generic envelope:
 **Server behavior:**
 - If room has 0 players → accept as `Player_1`, reply with `LOBBY_WAIT`
 - If room has 1 player → accept as `Player_2`, transition toward `GAME_START`
-- If room is full → reply `ERROR` (`ROOM_FULL`) and close socket
+- If match is `PAUSED` (or a seat is offline mid-match) and `display_name` matches that offline seat → **reattach** that seat (closed-terminal recovery), then `RESUME` when both seats are live
+- If room is full / name does not match an offline seat → reply `ERROR` (`ROOM_FULL`) and close socket
 
 ---
 
@@ -177,6 +182,7 @@ Generic envelope:
 | Key | Type | Description |
 |---|---|---|
 | `role` | string | Assigned role, typically `"Player_1"` |
+| `session_id` | string | Opaque seat token used later for `RECONNECT` |
 | `players_connected` | integer | Current count (1) |
 | `players_needed` | integer | Required capacity (2) |
 | `message` | string | Human-readable lobby status |
@@ -189,6 +195,7 @@ Generic envelope:
   "player_id": "SERVER",
   "payload": {
     "role": "Player_1",
+    "session_id": "a1b2c3d4e5f60718",
     "players_connected": 1,
     "players_needed": 2,
     "message": "Waiting for Player 2 to connect."
@@ -209,6 +216,7 @@ Generic envelope:
 |---|---|---|
 | `role` | string | Recipient's role: `"Player_1"` or `"Player_2"` |
 | `opponent` | string | Opponent display name |
+| `session_id` | string | Opaque seat token used later for `RECONNECT` |
 | `total_rounds` | integer | Fixed match length (10) |
 | `time_limit_sec` | integer | Per-round answer window (15) |
 
@@ -221,6 +229,7 @@ Generic envelope:
   "payload": {
     "role": "Player_1",
     "opponent": "Bob",
+    "session_id": "a1b2c3d4e5f60718",
     "total_rounds": 10,
     "time_limit_sec": 15
   },
@@ -366,8 +375,10 @@ Generic envelope:
 | `OUT_OF_TURN` | `MOVE` received outside `PLAYER_TURN` |
 | `ALREADY_ANSWERED` | Duplicate answer in the same round |
 | `STALE_ROUND` | `round` field does not match server round |
-| `ROOM_FULL` | Third client attempted to join |
+| `ROOM_FULL` | Third client attempted to join / match paused without session |
 | `UNKNOWN_TYPE` | Unsupported `msg_type` |
+| `UNKNOWN_SESSION` | `RECONNECT` `session_id` does not match a preserved seat |
+| `ALREADY_CONNECTED` | `RECONNECT` for a seat that is already live |
 
 **Sample:**
 
@@ -410,8 +421,10 @@ Generic envelope:
 ```
 
 **Server behavior:**
-- If match is active → declare opponent winner by forfeit via `GAME_OVER`, then `CLEANUP`
+- If match is active / paused and reason is intentional quit/forfeit → declare opponent winner by forfeit via `GAME_OVER`, then `CLEANUP`
 - If still in lobby → remove waiting player and return toward `WAITING_FOR_PLAYERS` / `INIT`
+
+> Unexpected transport drops are **not** signaled with `DISCONNECT`. They enter `PAUSED` (see §4.11–4.13).
 
 ---
 
@@ -425,7 +438,7 @@ Generic envelope:
 |---|---|---|
 | `result` | string | `"WIN"` \| `"DRAW"` \| `"FORFEIT"` |
 | `winner` | string \| null | Winning role, or `null` on draw |
-| `reason` | string | `"score"` \| `"opponent_disconnect"` \| `"opponent_forfeit"` |
+| `reason` | string | `"score"` \| `"opponent_disconnect"` \| `"opponent_forfeit"` \| `"reconnect_timeout"` |
 | `final_scores` | object | Final tallies |
 | `rounds_played` | integer | Completed rounds |
 
@@ -471,9 +484,130 @@ Generic envelope:
 
 ---
 
+### 4.11 `RECONNECT` — Client → Server
+
+**Purpose:** Reattach to a preserved match seat after a transport drop, using the `session_id` from `LOBBY_WAIT` / `GAME_START` / prior `RESUME`.
+
+**Payload fields:**
+
+| Key | Type | Constraints |
+|---|---|---|
+| `session_id` | string | Must match a seated offline session |
+| `display_name` | string | Informational; seat identity is keyed by `session_id` |
+
+**Sample:**
+
+```json
+{
+  "msg_type": "RECONNECT",
+  "player_id": "Player_1",
+  "payload": {
+    "session_id": "a1b2c3d4e5f60718",
+    "display_name": "Alice"
+  },
+  "timestamp": 1727000040
+}
+```
+
+**Server behavior:**
+- Valid offline session during `PAUSED` → reattach socket
+- When both seats are connected again → broadcast `RESUME` and restore the pre-pause FSM state
+- Unknown / live session → `ERROR` (`UNKNOWN_SESSION` / `ALREADY_CONNECTED`) and close socket
+
+`CONNECT` with a `session_id` field is accepted as an alternate reconnect path (same handler).
+
+---
+
+### 4.12 `GAME_PAUSED` — Server → Clients
+
+**Purpose:** Notify connected clients that the match is frozen while a disconnected peer may rejoin.
+
+**Payload fields:**
+
+| Key | Type | Description |
+|---|---|---|
+| `reason` | string | `"opponent_disconnect"` \| `"waiting_for_opponent"` |
+| `disconnected_role` | string \| null | Role that is offline |
+| `grace_sec` | integer | Seconds remaining in the reconnect window (60 at pause start) |
+| `round` | integer | Active round index |
+| `scores` | object | Current tallies |
+| `message` | string | Human-readable pause status |
+
+**Sample:**
+
+```json
+{
+  "msg_type": "GAME_PAUSED",
+  "player_id": "SERVER",
+  "payload": {
+    "reason": "opponent_disconnect",
+    "disconnected_role": "Player_2",
+    "grace_sec": 30,
+    "round": 4,
+    "scores": {"Player_1": 2, "Player_2": 1},
+    "message": "Player_2 disconnected. Match paused for 60s to allow reconnect."
+  },
+  "timestamp": 1727000041
+}
+```
+
+---
+
+### 4.13 `RESUME` — Server → Clients
+
+**Purpose:** Restore client UI after a successful reconnect (or notify the waiting opponent that play continues). Includes enough state to re-render the current question without a separate `QUESTION` push.
+
+**Payload fields:**
+
+| Key | Type | Description |
+|---|---|---|
+| `role` | string | Recipient role |
+| `opponent` | string \| null | Opponent display name |
+| `session_id` | string | Seat token (unchanged) |
+| `total_rounds` | integer | Match length |
+| `time_limit_sec` | integer | Nominal per-round window |
+| `scores` | object | Current tallies |
+| `round` | integer | Active round |
+| `answered` | object | Per-role submission flags |
+| `already_answered` | boolean | Whether this recipient already submitted |
+| `time_remaining_sec` | number | Remaining answer-window seconds |
+| `status` | string | FSM state being restored (usually `PLAYER_TURN`) |
+| `question` | object \| null | `{round, prompt, options, time_limit_sec}` snapshot |
+
+**Sample:**
+
+```json
+{
+  "msg_type": "RESUME",
+  "player_id": "SERVER",
+  "payload": {
+    "role": "Player_2",
+    "opponent": "Alice",
+    "session_id": "90ab12cd34ef5678",
+    "total_rounds": 10,
+    "time_limit_sec": 15,
+    "scores": {"Player_1": 2, "Player_2": 1},
+    "round": 4,
+    "answered": {"Player_1": true, "Player_2": false},
+    "already_answered": false,
+    "time_remaining_sec": 9.0,
+    "status": "PLAYER_TURN",
+    "question": {
+      "round": 4,
+      "prompt": "What is the default port for HTTPS?",
+      "options": {"A": "80", "B": "22", "C": "443", "D": "53"},
+      "time_limit_sec": 9
+    }
+  },
+  "timestamp": 1727000045
+}
+```
+
+---
+
 ## 5. Connection Termination & Socket Lifecycle
 
-Connections end either gracefully or abruptly. The protocol and server FSM must handle both.
+Connections end either gracefully or abruptly. The protocol and server FSM must handle both, and must distinguish intentional forfeit from recoverable transport loss.
 
 ### 5.1 Application-Layer Disconnect (`DISCONNECT`)
 
@@ -491,11 +625,13 @@ When the peer closes its socket cleanly:
 
 **Critical rule:** Treat `if not data:` as disconnect. Failing to break causes a busy-loop of empty reads at 100% CPU.
 
+During an active match, EOF enters `PAUSED` (session preserved) rather than an immediate forfeit.
+
 ```python
 data = sock.recv(4096)
 if not data:
     # Remote peer closed connection cleanly (TCP FIN received)
-    handle_client_disconnect(player_id)
+    handle_client_disconnect(player_id)  # may PAUSE instead of forfeit
     sock.close()
 ```
 
@@ -510,24 +646,27 @@ Causes include process kill (`kill -9`), power loss, or a severed CML link. Symp
 | `ConnectionAbortedError` | Connection aborted by host / OS |
 | `TimeoutError` | Optional socket timeout expired |
 
-Dispatch loops must catch these and trigger the same FSM disconnect path used for EOF:
+Dispatch loops must catch these and trigger the same recoverable disconnect path used for EOF (pause + grace, not instant forfeit):
 
 ```python
 try:
     chunk = sock.recv(4096)
     if not chunk:
-        trigger_state_transition("CLIENT_DISCONNECTED")
+        trigger_state_transition("CLIENT_DISCONNECTED")  # -> PAUSED if match active
 except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as e:
     logger.warning("Connection lost abruptly: %s", e)
     trigger_state_transition("CLIENT_DISCONNECTED")
 ```
 
-### 5.4 Forfeit Semantics
+### 5.4 Forfeit / Pause Semantics
 
 | Timing | Action |
 |---|---|
 | Lobby (`WAITING_FOR_PLAYERS`) | Drop disconnected seat; wait for a new player |
-| Active match (`GAME_START` … `EVALUATE_MOVE`) | Opponent wins by forfeit; send `GAME_OVER`; enter `CLEANUP` |
+| Active match + intentional `DISCONNECT` | Opponent wins by forfeit; send `GAME_OVER`; enter `CLEANUP` |
+| Active match + transport drop | Preserve session; enter `PAUSED`; 60s grace; `GAME_PAUSED` |
+| `PAUSED` + successful `RECONNECT` | Send `RESUME`; restore prior state / remaining timer |
+| `PAUSED` + grace timeout | Connected opponent wins (`reconnect_timeout`) or `CLEANUP` |
 | After `GAME_OVER` | Close remaining sockets; reclaim resources |
 
 ---
