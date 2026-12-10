@@ -71,3 +71,8 @@ Here is a table of the libraries and the reasons they were used.
 What went right: The message format and game flow were clear so the client and server stayed in sync. Deploying on CML with DNS worked as planned and the players could disconnect and rejoin without losing scores or progress even with slow/lossy connections.
 
 What could be improved: Reconnect testing and keeping screenshots consistent across runs took extra time. Later the game could be improved to support more than one game at once and make reconnect and error messages easier to spot in the logs. More customizable features could be added in future sprints if I decided to add more to the project outside of class.
+
+## 4. Sprint 5 video demo walk through
+
+Link to the video is https://youtu.be/kvmdkfWU0vs  
+Link to full video without edits to make it under 10 minutes is here if needed: https://youtu.be/ZgXwv0D5fCU
