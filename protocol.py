@@ -20,6 +20,9 @@ ALLOWED_MSG_TYPES: frozenset[str] = frozenset(
         "ERROR",
         "DISCONNECT",
         "GAME_OVER",
+        "RECONNECT",
+        "GAME_PAUSED",
+        "RESUME",
     }
 )
 

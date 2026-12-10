@@ -9,11 +9,13 @@
 
 ## 1. Overview
 
-The server FSM drives lobby admission, simultaneous answer windows, scoring, win/draw resolution, forfeit handling, and cleanup/reset. Clients are thin terminals; they do not own authoritative state.
+The server FSM drives lobby admission, simultaneous answer windows, scoring, win/draw resolution, forfeit handling, reconnect grace periods, and cleanup/reset. Clients are thin terminals; they do not own authoritative state.
 
-Terminal Trivia is simultaneous within each round (both players answer the same question during one window), but the FSM still uses the required lifecycle states:
+Terminal Trivia is simultaneous within each round (both players answer the same question during one window), but the FSM still uses the required lifecycle states, plus an optional pause for reconnect:
 
 `INIT` → `WAITING_FOR_PLAYERS` → `GAME_START` → `PLAYER_TURN` → `EVALUATE_MOVE` → `GAME_OVER` → `CLEANUP`
+
+Reconnect spur: `PLAYER_TURN` / `EVALUATE_MOVE` / `GAME_START` → `PAUSED` → (resume prior state) or → `GAME_OVER` on grace timeout.
 
 ---
 
@@ -26,6 +28,7 @@ Terminal Trivia is simultaneous within each round (both players answer the same 
 | `GAME_START` | Two players seated. Assign `Player_1` / `Player_2`, reset scores, emit `GAME_START`, prepare round 1. |
 | `PLAYER_TURN` | Answer window open. Broadcast `QUESTION`. Accept valid `MOVE`s from either player until both answered or 15s timeout. |
 | `EVALUATE_MOVE` | Score the round, broadcast `STATE_UPDATE`, decide whether more rounds remain. |
+| `PAUSED` | Match frozen after an unexpected transport drop. Seats and scores preserved; 60s grace timer running; `MOVE`s rejected. |
 | `GAME_OVER` | Emit final `GAME_OVER` (WIN / DRAW / FORFEIT). |
 | `CLEANUP` | Close sockets, clear seats/buffers, return to `INIT` for a subsequent match. |
 
@@ -49,11 +52,18 @@ stateDiagram-v2
     PLAYER_TURN --> PLAYER_TURN: valid MOVE from P1 or P2\n record answer (stay until both/timeout)
     PLAYER_TURN --> PLAYER_TURN: invalid / out-of-window MOVE\n send ERROR (stay)
     PLAYER_TURN --> EVALUATE_MOVE: both answered OR 15s timeout
-    PLAYER_TURN --> GAME_OVER: CLIENT_DISCONNECTED / DISCONNECT\n opponent wins by forfeit
+    PLAYER_TURN --> PAUSED: transport drop / send failure\n preserve session; start 60s grace
+    PLAYER_TURN --> GAME_OVER: intentional DISCONNECT (forfeit)\n opponent wins by forfeit
 
     EVALUATE_MOVE --> PLAYER_TURN: rounds remain\n send STATE_UPDATE + next QUESTION
     EVALUATE_MOVE --> GAME_OVER: round == total_rounds\n send STATE_UPDATE then resolve scores
-    EVALUATE_MOVE --> GAME_OVER: CLIENT_DISCONNECTED during scoring\n opponent wins by forfeit
+    EVALUATE_MOVE --> PAUSED: transport drop during scoring\n preserve session; start 60s grace
+    EVALUATE_MOVE --> GAME_OVER: intentional DISCONNECT during scoring\n opponent wins by forfeit
+
+    PAUSED --> PLAYER_TURN: RECONNECT both seats live\n send RESUME; restore remaining timer
+    PAUSED --> EVALUATE_MOVE: RECONNECT after mid-score pause\n resume scoring
+    PAUSED --> GAME_OVER: grace timer expires\n connected opponent wins (reconnect_timeout)
+    PAUSED --> CLEANUP: grace expires with no connected opponent
 
     GAME_OVER --> CLEANUP: broadcast GAME_OVER\n (WIN / DRAW / FORFEIT)
 
@@ -114,25 +124,42 @@ Invalid and out-of-turn moves **never** crash the server loop and **never** adva
 
 ---
 
-## 6. Disconnect & Forfeit Paths
+## 6. Disconnect, Pause, Reconnect & Forfeit Paths
 
-### 6.1 Graceful Application Disconnect
+### 6.1 Graceful Application Disconnect (intentional forfeit)
 
-Client sends `DISCONNECT` then closes the socket.
+Client sends `DISCONNECT` (`reason: "forfeit"` / `"quit"`) then closes the socket.
 
 | Current state | Handling |
 |---|---|
 | `WAITING_FOR_PLAYERS` | Remove seat; stay waiting or return toward `INIT` |
-| `GAME_START` / `PLAYER_TURN` / `EVALUATE_MOVE` | Opponent wins by forfeit → `GAME_OVER` → `CLEANUP` |
+| `GAME_START` / `PLAYER_TURN` / `EVALUATE_MOVE` / `PAUSED` | Opponent wins by forfeit → `GAME_OVER` → `CLEANUP` |
 | `GAME_OVER` / `CLEANUP` | Ignore redundant disconnects; finish cleanup |
 
-### 6.2 Transport EOF (0-byte `recv`)
+### 6.2 Transport EOF / Abrupt Drop → `PAUSED`
 
-Clean TCP FIN produces `recv() -> b""`. Treat identically to application disconnect for FSM purposes (opponent forfeit if match active).
+Clean TCP FIN (`recv() -> b""`) and abrupt drops (`ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`) during an active match **do not** immediately forfeit. Instead:
 
-### 6.3 Abrupt Drop (RST / exceptions)
+1. Keep the `ClientSession` (role, `session_id`, display name, scores, answers).
+2. Mark the seat `connected=False` and close only the dead socket.
+3. Cancel the round timer; remember remaining answer-window time.
+4. Enter `PAUSED`; broadcast `GAME_PAUSED` (`grace_sec: 60`) to still-connected peers.
+5. Start a 60-second grace timer thread.
 
-Catch `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, and optional `TimeoutError`. Trigger the same `CLIENT_DISCONNECTED` transition used for EOF.
+Relaunching the client with the **same display name** (`CONNECT`) during the grace window reattaches the preserved seat (no `session_id` required). `RECONNECT` with `session_id` remains supported.
+
+### 6.3 Reconnect During `PAUSED`
+
+Client opens a new TCP connection and sends `RECONNECT` with its `session_id` (issued in `LOBBY_WAIT` / `GAME_START`).
+
+| Outcome | Handling |
+|---|---|
+| Valid `session_id`, seat offline | Reattach socket; if both seats connected → send `RESUME` and restore prior state |
+| Grace expires, one seat still live | That seat wins via `GAME_OVER` (`reason: "reconnect_timeout"`) |
+| Grace expires, nobody connected | `CLEANUP` → `INIT` (no winner) |
+| Unknown / already-live session | `ERROR` (`UNKNOWN_SESSION` / `ALREADY_CONNECTED`) |
+
+`RESUME` restores role, scores, round, remaining time, and the current `question` so the client can re-render the prompt without waiting for a fresh `QUESTION`.
 
 ### 6.4 Forfeit `GAME_OVER` Payload Shape
 
@@ -178,14 +205,21 @@ while server_running:
     elif state == PLAYER_TURN:
         accept MOVE / DISCONNECT / socket events until both answered or timeout
         on invalid MOVE: send ERROR; continue
-        on disconnect: state = GAME_OVER (forfeit)
+        on intentional DISCONNECT: state = GAME_OVER (forfeit)
+        on transport drop: preserve session; state = PAUSED
         else: state = EVALUATE_MOVE
 
     elif state == EVALUATE_MOVE:
         score_round(); broadcast STATE_UPDATE
-        if disconnect observed: state = GAME_OVER (forfeit)
+        on intentional DISCONNECT: state = GAME_OVER (forfeit)
+        on transport drop: preserve session; state = PAUSED
         elif round < 10: round += 1; broadcast QUESTION; state = PLAYER_TURN
         else: state = GAME_OVER
+
+    elif state == PAUSED:
+        on RECONNECT (valid session_id): reattach seat
+        if both seats connected: send RESUME; restore pre_pause_state + timer
+        on grace timeout: forfeit to connected opponent or CLEANUP
 
     elif state == GAME_OVER:
         broadcast GAME_OVER (WIN/DRAW/FORFEIT)
@@ -208,7 +242,9 @@ while server_running:
 
 - [x] Mermaid `stateDiagram-v2` embedded directly in this Markdown file
 - [x] Required states modeled: `INIT`, `WAITING_FOR_PLAYERS`, `GAME_START`, `PLAYER_TURN`, `EVALUATE_MOVE`, `GAME_OVER`, `CLEANUP`
+- [x] Optional reconnect state modeled: `PAUSED` with 60s grace period + display-name reclaim
 - [x] Role assignment (`Player_1` / `Player_2`) documented
 - [x] Invalid / out-of-turn moves send `ERROR` and stay in-state
-- [x] Graceful and abrupt disconnects produce forfeit → `GAME_OVER` → `CLEANUP`
+- [x] Intentional `DISCONNECT` produces forfeit → `GAME_OVER` → `CLEANUP`
+- [x] Transport drops pause the match, preserve sessions, and allow `RECONNECT`/`RESUME`
 - [x] Post-game reset path (`CLEANUP` → `INIT`) defined
